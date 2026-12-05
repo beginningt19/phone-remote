@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Phone Remote</string>
+    <string name="a11y_description">Lets a phone that you connect with Phone Remote tap, swipe and type on this phone. It only works while you are sharing this screen with Phone Remote, after you tap Start sharing and accept the prompt.</string>
+</resources>
