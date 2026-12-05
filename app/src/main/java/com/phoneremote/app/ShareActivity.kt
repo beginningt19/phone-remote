@@ -22,6 +22,7 @@ class ShareActivity : AppCompatActivity() {
     private lateinit var txtPin: TextView
     private lateinit var txtStatus: TextView
     private lateinit var txtA11y: TextView
+    private lateinit var txtLog: TextView
     private lateinit var btnStart: Button
 
     private val consent = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
@@ -47,6 +48,7 @@ class ShareActivity : AppCompatActivity() {
         txtPin = findViewById(R.id.txtPin)
         txtStatus = findViewById(R.id.txtStatus)
         txtA11y = findViewById(R.id.txtA11y)
+        txtLog = findViewById(R.id.txtLog)
         btnStart = findViewById(R.id.btnStart)
 
         txtId.text = Prefs.pretty(Prefs.myId(this))
@@ -80,6 +82,7 @@ class ShareActivity : AppCompatActivity() {
     }
 
     private fun refresh() {
+        txtLog.text = ShareService.log.toString().ifBlank { "—" }
         val a11y = ControlService.isEnabled(this)
         txtA11y.text = if (a11y) {
             "✅ Remote control is ON — the other phone can tap and type here."

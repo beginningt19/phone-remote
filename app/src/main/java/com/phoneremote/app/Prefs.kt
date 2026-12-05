@@ -5,7 +5,7 @@ import java.security.SecureRandom
 import java.util.Locale
 
 object Prefs {
-    const val DEFAULT_SERVER = "0.peerjs.com"
+    const val DEFAULT_SERVER = "ntfy.sh"
     private const val NAME = "phoneremote"
     private val rnd = SecureRandom()
 
@@ -36,12 +36,19 @@ object Prefs {
 
     fun randomDigits(n: Int): String = (1..n).map { ('0' + rnd.nextInt(10)) }.joinToString("")
 
+    fun randomHex(bytes: Int): String {
+        val b = ByteArray(bytes)
+        rnd.nextBytes(b)
+        return b.joinToString("") { "%02x".format(it) }
+    }
+
     fun newPin(): String = String.format(Locale.US, "%04d", rnd.nextInt(10_000))
 
     fun pretty(id: String): String = id.chunked(3).joinToString(" ")
 
     fun server(c: Context): String =
-        sp(c).getString("server", null)?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_SERVER
+        sp(c).getString("server", null)?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.contains("peerjs") } ?: DEFAULT_SERVER
 
     fun turnUrl(c: Context): String = sp(c).getString("turn_url", "") ?: ""
     fun turnUser(c: Context): String = sp(c).getString("turn_user", "") ?: ""

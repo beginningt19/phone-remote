@@ -17,6 +17,9 @@ import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import java.nio.ByteBuffer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /** Shared WebRTC setup used by both the sharing side and the controlling side. */
 object Rtc {
@@ -85,10 +88,38 @@ object Rtc {
             }
         }
         return PeerConnection.RTCConfiguration(servers).apply {
-            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+            // Gather once, so a link that can't be made is reported as failed instead of waiting forever.
+            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
         }
     }
+}
+
+/** Short, timestamped list of connection steps shown on screen for troubleshooting. */
+class DiagLog(private val max: Int = 40) {
+    private val lines = ArrayDeque<String>()
+    private val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    @Synchronized
+    fun add(s: String) {
+        lines.addLast("${fmt.format(Date())}  $s")
+        while (lines.size > max) lines.removeFirst()
+    }
+
+    @Synchronized
+    fun clear() = lines.clear()
+
+    @Synchronized
+    override fun toString(): String = lines.joinToString("\n")
+}
+
+/** "host 192.168.1.20 udp" from a raw ICE candidate line. */
+fun describeCandidate(sdp: String): String {
+    val t = sdp.trim().split(Regex("\\s+"))
+    val typ = t.indexOf("typ").let { if (it >= 0 && it + 1 < t.size) t[it + 1] else "?" }
+    val ip = t.getOrNull(4) ?: "?"
+    val proto = t.getOrNull(2) ?: "?"
+    return "$typ $ip $proto"
 }
 
 fun DataChannel.sendText(s: String): Boolean =

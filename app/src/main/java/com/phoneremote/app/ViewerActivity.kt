@@ -20,7 +20,6 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
 import org.webrtc.DataChannel
-import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.PeerConnection
 import org.webrtc.RendererCommon
@@ -30,14 +29,14 @@ import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoTrack
 
 /** Runs on the controlling phone: connects with ID + PIN, shows and drives the other screen. */
-class ViewerActivity : AppCompatActivity(), Signaling.Listener {
+class ViewerActivity : AppCompatActivity(), Mailbox.Listener {
 
     private lateinit var connectPanel: View
-    private lateinit var remotePanel: View
     private lateinit var inputId: EditText
     private lateinit var inputPin: EditText
     private lateinit var btnConnect: Button
     private lateinit var txtStatus: TextView
+    private lateinit var txtLog: TextView
     private lateinit var renderer: SurfaceViewRenderer
     private lateinit var overlay: TouchOverlay
     private lateinit var overlayMsg: TextView
@@ -45,20 +44,43 @@ class ViewerActivity : AppCompatActivity(), Signaling.Listener {
     private lateinit var textInput: EditText
 
     private val main = Handler(Looper.getMainLooper())
-    private var signaling: Signaling? = null
+    private val log = DiagLog()
+    private var server = Prefs.DEFAULT_SERVER
+    private var box: Mailbox? = null
+    private var replyTopic: String? = null
+    private var sessionTopic: String? = null
+    private var presenceTopic: String? = null
+    private var helloSent = false
+    private var gotOffer = false
+    private var answerSent = false
+    private var linked = false
     private var pc: PeerConnection? = null
     private var dc: DataChannel? = null
     private var remoteTrack: VideoTrack? = null
-    private var hostPeer: String? = null
-    private var pin = ""
-    private var helloSent = false
-    private var remoteSet = false
-    private val pendingCands = ArrayList<IceCandidate>()
     private var showingRemote = false
 
+    private val pingCheck = Runnable {
+        val reply = replyTopic
+        val presence = presenceTopic
+        if (!gotOffer && reply != null && presence != null) {
+            note("No reply yet — checking whether that phone is online…")
+            Mailbox.post(server, presence, JSONObject().put("k", "ping").put("from", reply))
+        }
+    }
     private val noAnswer = Runnable {
-        if (pc == null && hostPeer != null) {
-            fail("No answer from that phone. Check the ID, and that the other phone shows “Waiting for the other phone to connect”.")
+        if (!gotOffer && sessionTopic != null) {
+            fail(
+                "No answer from that phone. Check the ID and PIN, and that the other phone shows " +
+                    "“Waiting for the other phone to connect”."
+            )
+        }
+    }
+    private val linkTimeout = Runnable {
+        if (!linked && pc != null) {
+            fail(
+                "The phones found each other but couldn't link directly. " +
+                    "Send me a screenshot of the connection log on both phones."
+            )
         }
     }
     private val hideMsg = Runnable { overlayMsg.visibility = View.GONE }
@@ -67,11 +89,11 @@ class ViewerActivity : AppCompatActivity(), Signaling.Listener {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_viewer)
         connectPanel = findViewById(R.id.connectPanel)
-        remotePanel = findViewById(R.id.remotePanel)
         inputId = findViewById(R.id.inputId)
         inputPin = findViewById(R.id.inputPin)
         btnConnect = findViewById(R.id.btnConnect)
         txtStatus = findViewById(R.id.txtStatus)
+        txtLog = findViewById(R.id.txtLog)
         renderer = findViewById(R.id.renderer)
         overlay = findViewById(R.id.overlay)
         overlayMsg = findViewById(R.id.txtOverlayMsg)
@@ -81,7 +103,10 @@ class ViewerActivity : AppCompatActivity(), Signaling.Listener {
         Rtc.init(this)
         renderer.init(Rtc.egl.eglBaseContext, object : RendererCommon.RendererEvents {
             override fun onFirstFrameRendered() {
-                main.post { showRemote() }
+                main.post {
+                    note("Picture received")
+                    onLinked()
+                }
             }
 
             override fun onFrameResolutionChanged(videoWidth: Int, videoHeight: Int, rotation: Int) {
@@ -136,11 +161,25 @@ class ViewerActivity : AppCompatActivity(), Signaling.Listener {
         txtStatus.text = s
     }
 
+    private fun note(s: String) {
+        log.add(s)
+        txtLog.text = log.toString()
+    }
+
+    private fun onLinked() {
+        if (pc == null) return
+        if (!linked) {
+            linked = true
+            main.removeCallbacks(linkTimeout)
+            setStatus("Connected.")
+        }
+        showRemote()
+    }
+
     private fun showRemote() {
-        if (showingRemote || pc == null) return
+        if (showingRemote) return
         showingRemote = true
         connectPanel.visibility = View.GONE
-        remotePanel.visibility = View.VISIBLE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val ctl = WindowCompat.getInsetsController(window, window.decorView)
         ctl.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -149,7 +188,6 @@ class ViewerActivity : AppCompatActivity(), Signaling.Listener {
 
     private fun showConnect() {
         showingRemote = false
-        remotePanel.visibility = View.GONE
         keyboardRow.visibility = View.GONE
         connectPanel.visibility = View.VISIBLE
         btnConnect.isEnabled = true
@@ -198,6 +236,7 @@ class ViewerActivity : AppCompatActivity(), Signaling.Listener {
     }
 
     private fun fail(msg: String) {
+        note("Stopped: $msg")
         disconnect(false)
         showConnect()
         setStatus(msg)
@@ -224,72 +263,85 @@ class ViewerActivity : AppCompatActivity(), Signaling.Listener {
         getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(inputPin.windowToken, 0)
 
         disconnect(false)
-        hostPeer = ShareService.peerIdFor(id)
-        pin = p
+        log.clear()
+        server = Prefs.server(this)
+        val reply = Topics.random()
+        replyTopic = reply
+        sessionTopic = Topics.session(id, p)
+        presenceTopic = Topics.presence(id)
         helloSent = false
+        gotOffer = false
         btnConnect.isEnabled = false
         setStatus("Connecting…")
-        signaling = Signaling(
-            Prefs.server(this), "phoneremote-v" + Prefs.randomDigits(12), Prefs.randomToken(), this
-        ).also { it.connect() }
+        note("Connecting to the meeting server ($server)…")
+        box = Mailbox(server, reply, this).also { it.connect() }
         main.postDelayed(noAnswer, 25_000)
     }
 
     private fun deviceName(): String =
         Settings.Global.getString(contentResolver, "device_name")?.takeIf { it.isNotBlank() } ?: Build.MODEL
 
-    override fun onReady() {
-        val host = hostPeer ?: return
-        if (helloSent) return
+    override fun onOpen(box: Mailbox) {
+        if (box !== this.box || helloSent) return
+        val session = sessionTopic ?: return
+        val reply = replyTopic ?: return
         helloSent = true
-        signaling?.send("OFFER", host, JSONObject().put("k", "hello").put("pin", pin).put("name", deviceName()))
+        note("Online — sending the request")
         setStatus("Asking the other phone…")
+        Mailbox.post(
+            server, session,
+            JSONObject().put("k", "hello").put("from", reply).put("name", deviceName())
+        ) { ok -> main.post { note(if (ok) "Request delivered to the meeting server" else "Request could NOT be sent (internet?)") } }
+        main.postDelayed(pingCheck, 8_000)
     }
 
-    override fun onProblem(message: String) {
-        if (pc == null && hostPeer != null) setStatus(message)
+    override fun onProblem(box: Mailbox, message: String) {
+        if (box !== this.box) return
+        note(message)
+        if (!gotOffer) setStatus(message)
     }
 
-    override fun onSignal(type: String, src: String, payload: JSONObject) {
-        if (src != hostPeer) return
-        if (type == "EXPIRE") {
-            if (pc == null) {
-                fail("That phone isn't sharing right now. On it: Phone Remote → Share this phone → Start sharing.")
-            }
-            return
-        }
-        when (payload.optString("k")) {
-            "reject" -> fail(payload.optString("reason").ifBlank { "The other phone refused the connection." })
-            "offer" -> onOffer(payload)
-            "cand" -> {
-                val c = candidateFrom(payload.optJSONObject("c") ?: return)
-                val p = pc ?: return
-                if (remoteSet) p.addIceCandidate(c) else pendingCands.add(c)
+    override fun onMessage(box: Mailbox, msg: JSONObject) {
+        if (box !== this.box) return
+        when (msg.optString("k")) {
+            "offer" -> onOffer(msg)
+            "reject" -> fail(msg.optString("reason").ifBlank { "The other phone refused the connection." })
+            "pong" -> if (!gotOffer) {
+                fail("That phone is sharing, but the PIN doesn't match. Check the PIN — it changes every time sharing starts.")
             }
             "bye" -> fail("The other phone stopped sharing.")
         }
     }
 
-    private fun onOffer(payload: JSONObject) {
+    private fun onOffer(msg: JSONObject) {
+        val sdp = Sdp.unpack(msg.optString("z"))
+        if (sdp == null) {
+            note("Received a damaged offer")
+            return
+        }
+        gotOffer = true
         main.removeCallbacks(noAnswer)
-        val host = hostPeer ?: return
+        main.removeCallbacks(pingCheck)
+        note("Offer received — their paths: ${Sdp.paths(sdp)}")
         closePeer()
-        remoteSet = false
-        pendingCands.clear()
+        answerSent = false
+        linked = false
         val conn = Rtc.factory.createPeerConnection(
-            Rtc.config(this, payload.optJSONArray("ice")),
+            Rtc.config(this, msg.optJSONArray("ice")),
             object : PcObserver() {
-                override fun onIceCandidate(candidate: IceCandidate?) {
-                    val c = candidate ?: return
-                    main.post {
-                        if (hostPeer == host) {
-                            signaling?.send("CANDIDATE", host, JSONObject().put("k", "cand").put("c", c.toJson()))
-                        }
-                    }
+                override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {
+                    if (state == PeerConnection.IceGatheringState.COMPLETE) main.post { sendAnswer() }
+                }
+
+                override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                    main.post { onIceState(state) }
                 }
 
                 override fun onConnectionChange(newState: PeerConnection.PeerConnectionState?) {
-                    main.post { onPeerState(newState) }
+                    main.post {
+                        note("Link: $newState")
+                        if (newState == PeerConnection.PeerConnectionState.CONNECTED) onLinked()
+                    }
                 }
 
                 override fun onTrack(transceiver: RtpTransceiver?) {
@@ -297,6 +349,7 @@ class ViewerActivity : AppCompatActivity(), Signaling.Listener {
                     main.post {
                         remoteTrack = t
                         t.addSink(renderer)
+                        note("Video track ready")
                     }
                 }
 
@@ -312,31 +365,38 @@ class ViewerActivity : AppCompatActivity(), Signaling.Listener {
         }
         pc = conn
         setStatus("Connecting the screen…")
+        main.postDelayed(linkTimeout, 35_000)
         conn.setRemoteDescription(object : SdpAdapter() {
             override fun onSetSuccess() {
-                main.post {
-                    if (pc !== conn) return@post
-                    remoteSet = true
-                    pendingCands.forEach { conn.addIceCandidate(it) }
-                    pendingCands.clear()
-                    makeAnswer(conn, host)
-                }
+                main.post { if (pc === conn) makeAnswer(conn) }
             }
 
             override fun onSetFailure(error: String?) {
                 main.post { fail("Connection setup failed: $error") }
             }
-        }, SessionDescription(SessionDescription.Type.OFFER, payload.optString("sdp")))
+        }, SessionDescription(SessionDescription.Type.OFFER, sdp))
     }
 
-    private fun makeAnswer(conn: PeerConnection, host: String) {
+    private fun makeAnswer(conn: PeerConnection) {
         conn.createAnswer(object : SdpAdapter() {
             override fun onCreateSuccess(desc: SessionDescription?) {
                 val d = desc ?: return
                 main.post {
                     if (pc !== conn) return@post
-                    conn.setLocalDescription(SdpAdapter(), d)
-                    signaling?.send("ANSWER", host, JSONObject().put("k", "answer").put("sdp", d.description))
+                    conn.setLocalDescription(object : SdpAdapter() {
+                        override fun onSetSuccess() {
+                            main.post {
+                                if (pc === conn) {
+                                    note("Collecting network paths…")
+                                    main.postDelayed({ if (pc === conn) sendAnswer() }, 2500)
+                                }
+                            }
+                        }
+
+                        override fun onSetFailure(error: String?) {
+                            main.post { fail("Connection setup failed: $error") }
+                        }
+                    }, d)
                 }
             }
 
@@ -346,11 +406,36 @@ class ViewerActivity : AppCompatActivity(), Signaling.Listener {
         }, MediaConstraints())
     }
 
+    private fun sendAnswer() {
+        val conn = pc ?: return
+        val session = sessionTopic ?: return
+        val reply = replyTopic ?: return
+        if (answerSent) return
+        val d = conn.localDescription ?: return
+        answerSent = true
+        note("My paths: ${Sdp.paths(d.description)}")
+        Mailbox.post(
+            server, session,
+            JSONObject().put("k", "answer").put("from", reply).put("z", Sdp.pack(d.description))
+        ) { ok -> main.post { note(if (ok) "Answer sent — linking…" else "Answer could NOT be sent (internet?)") } }
+    }
+
     private fun attachChannel(ch: DataChannel) {
         dc = ch
         ch.registerObserver(object : DataChannel.Observer {
             override fun onBufferedAmountChange(previousAmount: Long) {}
-            override fun onStateChange() {}
+            override fun onStateChange() {
+                val st = try {
+                    ch.state()
+                } catch (_: Exception) {
+                    null
+                }
+                main.post {
+                    note("Control channel: $st")
+                    if (st == DataChannel.State.OPEN) onLinked()
+                }
+            }
+
             override fun onMessage(buffer: DataChannel.Buffer?) {
                 val s = buffer?.text() ?: return
                 main.post { onHostMessage(s) }
@@ -367,16 +452,16 @@ class ViewerActivity : AppCompatActivity(), Signaling.Listener {
         if (o.optString("t") == "warn") flash(o.optString("m"))
     }
 
-    private fun onPeerState(s: PeerConnection.PeerConnectionState?) {
+    private fun onIceState(s: PeerConnection.IceConnectionState?) {
+        if (pc == null) return
+        note("Network check: $s")
         when (s) {
-            PeerConnection.PeerConnectionState.CONNECTED -> {
-                setStatus("Connected.")
-                showRemote()
-            }
-            PeerConnection.PeerConnectionState.DISCONNECTED -> if (showingRemote) flash("Connection unstable…")
-            PeerConnection.PeerConnectionState.FAILED -> fail(
-                "Couldn't link the two phones. Try again; if it keeps failing, put one phone on Wi-Fi " +
-                    "or add a TURN relay server in Connection settings."
+            PeerConnection.IceConnectionState.CONNECTED,
+            PeerConnection.IceConnectionState.COMPLETED -> onLinked()
+            PeerConnection.IceConnectionState.DISCONNECTED -> if (showingRemote) flash("Connection unstable…")
+            PeerConnection.IceConnectionState.FAILED -> fail(
+                "The phones found each other but couldn't link directly. " +
+                    "Send me a screenshot of the connection log on both phones."
             )
             else -> Unit
         }
@@ -420,14 +505,20 @@ class ViewerActivity : AppCompatActivity(), Signaling.Listener {
 
     private fun disconnect(sayBye: Boolean) {
         main.removeCallbacks(noAnswer)
-        val host = hostPeer
-        if (sayBye && host != null) signaling?.send("LEAVE", host, JSONObject().put("k", "bye"))
+        main.removeCallbacks(pingCheck)
+        main.removeCallbacks(linkTimeout)
+        val session = sessionTopic
+        val reply = replyTopic
+        if (sayBye && session != null && reply != null) {
+            Mailbox.post(server, session, JSONObject().put("k", "bye").put("from", reply))
+        }
         closePeer()
-        signaling?.close()
-        signaling = null
-        hostPeer = null
-        remoteSet = false
-        pendingCands.clear()
+        box?.close()
+        box = null
+        sessionTopic = null
+        presenceTopic = null
+        replyTopic = null
+        linked = false
     }
 
     override fun onDestroy() {
