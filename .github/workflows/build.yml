@@ -3,6 +3,7 @@ name: Build APK
 on:
   push:
     branches: [main]
+    paths-ignore: ['tools/**', '.github/workflows/signal-test.yml', 'README.md']
   workflow_dispatch:
 
 permissions:
